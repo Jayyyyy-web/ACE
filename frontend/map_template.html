@@ -692,7 +692,7 @@ document.addEventListener("keydown", e => {
 window.addEventListener("resize", fitFrame);
 
 // ---------- filters ----------
-const COUNTRY_NAMES = {
+const COUNTRY_NAMES = { NOR: "Norway",
   TWN: "Taiwan", USA: "United States", SGP: "Singapore", HKG: "Hong Kong", FIN: "Finland",
   KOR: "South Korea", IDN: "Indonesia", JPN: "Japan", MAC: "Macau", TUR: "Türkiye",
   THA: "Thailand", RUS: "Russia", GBR: "United Kingdom", POL: "Poland", other: "Other (worldwide)",
@@ -847,6 +847,12 @@ if (hasScan) {
 
 document.getElementById("gen").textContent = GENERATED;
 apply();
+// Start on the country with the most cameras, not always on Taiwan.
+const busiest = Object.entries(countryCounts).sort((a, b) => b[1] - a[1])[0];
+if (busiest) {
+  const pts = CAMERAS.filter(c => c.country === busiest[0] && c.lat && c.lon).map(c => [c.lat, c.lon]);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.05));
+}
 </script>
 </body>
 </html>

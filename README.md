@@ -29,7 +29,7 @@ pip install -r requirements.txt              # everything (large: includes PyTor
 No account or API key needed.
 
 ```bash
-python -m src.find     # find and test the proper cameras (about 10-20 minutes the first time)
+python -m src.find     # find and test the proper cameras (1.5-2.5 hours with the US; about 20 minutes without, see --group)
 python -m src.map      # see them on the map
 ```
 
@@ -41,11 +41,13 @@ In the map's viewer, **Rewind** can keep the last 30–60 minutes of a camera so
 |---|---|---|
 | **Live**: new pictures keep arriving; nothing frozen, still or pre-recorded | always | |
 | **Sharp**: picture size, read from the video itself | 1280×720 or better | `--min-height 1080` (Full HD only) or `480` |
-| **Smooth**: frames per second | at least 2 | `--min-fps 0` allows slideshows |
-| **Close to real time** | at most 15 s behind | `--max-delay 10`, `--max-delay 25` |
+| **Smooth**: frames per second | at least 15 | `--min-fps 2` allows choppy video, `0` slideshows |
+| **Close to real time** | at most 30 s behind | `--max-delay 15` |
 | **Plays in the map**: the server lets other sites play its video (CORS), in H.264 | always | |
 
 Only cameras that pass go to `data/proper_cameras.json`, and the map then shows only those (`python -m src.map --all` shows the old, much bigger list). `data/find_report.csv` (opens in Excel) lists every camera tested and why any failed. Cameras found too small are skipped for a week so later runs are quicker (`--retest` checks them again). No video is saved.
+
+To redo only part of the list and keep the rest, name it and add `--add`: `python -m src.find --source les-caltrans --add`. The finder tests at most 6 cameras at once on any one server, and leaves a server alone for the rest of the run if it stops answering.
 
 **How live is live?** MJPEG video (blue pins) sends each picture the moment it's taken, so it's real time. HLS video (pink pins) arrives in chunks, and the map plays it about one and a half chunks plus a few seconds behind, so servers that send short chunks are the most live. The finder works out each camera's delay from its chunk length, how old its newest video is, and how fast a chunk downloads. Checked against cameras' on-screen clocks, that estimate was right to within a few seconds.
 
@@ -65,7 +67,7 @@ Only cameras that pass go to `data/proper_cameras.json`, and the map then shows 
 | `krasnoyarsk` | Krasnoyarsk city cameras (cam.krk.ru, run by Orion Telecom) | yes |
 | `poland` | Gdańsk, Gdynia and Sopot city and seaside cameras (TASK, Gdańsk University of Technology) (new) | yes |
 | `istanbul` | Istanbul Metropolitan Municipality | yes |
-| `us` | US state transport departments (about 13,000 cameras) | no: hundreds are HD (Seattle, Caltrans, Maryland, Minnesota, Hawaii) but sent in 10–15-second chunks, about 18–25 s behind, and testing them all takes a while. Try `python -m src.find --group us --max-delay 30`. |
+| `us` | US state transport departments (about 20,000 video streams; hundreds are HD, but sent in 10–15-second chunks, about 18–25 s behind) | yes; this is most of the run. Leave it out by naming other groups with `--group`. |
 | `other` | Taiwan freeways and provincial highways, Japan Coast Guard, Macau: all official, all below 720p | no |
 
 ### What the survey found (November 2026)
@@ -79,7 +81,7 @@ Before the finder was written, samples from every source were tested from ACE's 
 | **Bantul** (Indonesia) | The best find: 29 of 39 cameras live in HD (16 at 1080p), 25 frames a second, 2-second chunks. Their on-screen clocks showed the map playing them **7–9 seconds** behind real time. |
 | **Sejong** (Korea) | 25–28 of 45 passed in each run, nearly all 1080p at 25 frames a second, in 3-second chunks: about 8 s behind (estimated). The city's own Sejong-N portal (smart.sejong.go.kr) streams them. |
 | **Gdańsk, Gdynia, Sopot** (Poland) | 5 of 6 passed: 1080p (one 2560×1440), 25 frames a second, 6-second chunks: about 12 s behind (estimated). |
-| **Yogyakarta City** (Indonesia) | Sharp (720p and 1080p, 25 frames a second) but 11-second chunks: 23–36 s behind by their clocks, so it misses the default bar. Try `--max-delay 40`. |
+| **Yogyakarta City** (Indonesia) | Sharp (720p and 1080p, 25 frames a second) but 11-second chunks: 23–36 s behind by their clocks, so some miss the default 30 s bar. |
 | Other Korean cities | Mostly 640×480 to 720×480 in 10–12-second chunks (about 20 s behind). Seoul, Busan, Ulsan, Ansan (labelled Full HD) and Chungju didn't answer the test environment; they may answer you. |
 | **Krasnoyarsk** (Orion Telecom) | Sharp (1080p, 20–30 frames a second), but its server sends 15–17-second chunks, so even the map's faster player runs it about 25–35 s behind: it misses the default bar, and `--max-delay 40` keeps it. Most of its cameras refused the test environment (HTTP 403); they may answer you. |
 | US state DOTs | Mostly 320×240 to 720×480. The HD ones use long chunks (Delaware 17 s, Mississippi 11 s): 20–30 s behind. |

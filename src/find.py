@@ -1,14 +1,14 @@
 """Find proper cameras: live video that's sharp, smooth, close to real time,
 and plays in the map. Every camera is tested before it's kept.
 
-    python -m src.find          # find and test (about 10-20 minutes the first time)
+    python -m src.find          # find and test (the US part makes the first run long)
     python -m src.map           # then see them on the map
 
 The bar (change it with the options shown):
   live         new pictures keep arriving: nothing frozen, still or pre-recorded
   sharp        1280x720 or better                        --min-height 1080 (or 480)
-  smooth       at least 2 frames a second                --min-fps 0 to allow slideshows
-  near live    no more than 15 seconds behind real time  --max-delay 25
+  smooth       at least 15 frames a second               --min-fps 2 (0 to allow slideshows)
+  near live    no more than 30 seconds behind real time  --max-delay 15
   playable     the camera's server lets other sites (the map) play its video,
                in H.264, which every browser plays
 
@@ -24,7 +24,8 @@ small are skipped for a week so later runs are quicker (--retest to recheck).
 
     python -m src.find --group taiwan               # one group
     python -m src.find --list                       # the groups and their sources
-    python -m src.find --group us --max-delay 30    # US DOTs (off by default)
+    python -m src.find --group us                   # US DOTs only
+    python -m src.find --source les-caltrans --add  # redo one source, keep the rest
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import argparse
 import csv
 import fnmatch
 import json
+import random
 import threading
 import time
 from collections import Counter, defaultdict
@@ -53,6 +55,11 @@ SMALL_SKIP_DAYS = 7  # a camera's picture size rarely changes
 # is skipped for the rest of the run: some servers only answer some
 # countries, and waiting on each of their cameras takes ages.
 HOST_GIVE_UP = 6
+# A server that did answer, then refuses this many cameras in a row, has gone
+# down or had enough of us: leave it alone for the rest of the run.
+HOST_WENT_QUIET = 20
+HOST_AT_ONCE = 6    # most cameras tested at the same moment on one server
+MJPEG_AT_ONCE = 12  # MJPEG frame rates are timed live, so a crowded connection would spoil them
 _REFUSALS = ("ConnectionError", "ConnectTimeout", "ReadTimeout", "SSLError", "ProxyError", "HTTP 403")
 
 
@@ -61,10 +68,17 @@ class _Servers:
         self.lock = threading.Lock()
         self.refused: Counter = Counter()
         self.answered: set[str] = set()
+        self.in_a_row: Counter = Counter()
+        self.quiet: set[str] = set()
+        self.slots: dict[str, threading.Semaphore] = defaultdict(lambda: threading.Semaphore(HOST_AT_ONCE))
+
+    def slot(self, host: str) -> threading.Semaphore:
+        with self.lock:
+            return self.slots[host]
 
     def given_up(self, host: str) -> bool:
         with self.lock:
-            return host not in self.answered and self.refused[host] >= HOST_GIVE_UP
+            return host in self.quiet or (host not in self.answered and self.refused[host] >= HOST_GIVE_UP)
 
     def note(self, host: str, r: dict) -> None:
         refused = r.get("status") == "tls-error" or (
@@ -72,8 +86,12 @@ class _Servers:
         with self.lock:
             if refused:
                 self.refused[host] += 1
+                self.in_a_row[host] += 1
+                if host in self.answered and self.in_a_row[host] >= HOST_WENT_QUIET:
+                    self.quiet.add(host)
             else:
                 self.answered.add(host)
+                self.in_a_row[host] = 0
 
     def skipped(self) -> list[str]:
         return sorted(h for h, n in self.refused.items() if n >= HOST_GIVE_UP and h not in self.answered)
@@ -100,7 +118,7 @@ GROUPS = [
           "Bantul: 1080p, 25 fps, about 8 s behind. Pekanbaru (720p, 5 s chunks) and Magelang (2 s chunks) "
           "are near live too (about 8-13 s). Yogyakarta City is HD but 20-35 s behind."),
     Group("norway", "Norwegian road cameras (Statens vegvesen)", ("les-vegvesen_video",), True,
-          "Open licence (NLOD). Many 720p, but 12-second chunks: about 20 s behind, so --max-delay 25."),
+          "Open licence (NLOD). Many 720p, but 12-second chunks: about 20 s behind."),
     Group("thailand", "Thai highway cameras (Department of Highways)", ("les-trafficvision",), True,
           "Some 720p and 1080p. Their server refuses some countries."),
     Group("korea", "Korean city traffic centres",
@@ -119,9 +137,9 @@ GROUPS = [
            "les-goakamai_hdot", "les-iowa_dot", "les-vdot",
            "ora-*", "us-*", "argus-virginia", "argus-arlingtonva", "argus-njta", "argus-pgctrip", "argus-msdot",
            "argus-oktraffic", "argus-wv511", "argus-castlerock", "argus-arcgis_cams", "argus-ny511",
-           "argus-cotrip", "argus-scdot", "argus-mdchart", "argus-caltrans", "argus-opentrafficcam"), False,
+           "argus-cotrip", "argus-scdot", "argus-mdchart", "argus-caltrans", "argus-opentrafficcam"), True,
           "About 13,000 cameras. Hundreds are HD (Seattle, Caltrans, Maryland, Minnesota, Hawaii) but "
-          "sent in 10-15 second chunks: about 18-25 s behind, so --max-delay 30. Slow to test."),
+          "sent in 10-15 second chunks: about 18-25 s behind. Slow to test."),
     Group("other", "Low-resolution official cameras",
           ("freeway", "thb", "argus-twipcam", "argus-taiwan-freeway", "argus-kaiho", "argus-dsat",
            "argus-bondowoso"), False,
@@ -133,8 +151,8 @@ GROUP_BY_KEY = {g.key: g for g in GROUPS}
 @dataclass
 class Bar:
     min_height: int = 720
-    min_fps: float = 2.0
-    max_delay: float = 15.0
+    min_fps: float = 15.0
+    max_delay: float = 30.0
 
 
 # --------------------------------------------------------------------------
@@ -186,7 +204,7 @@ def gather(patterns: list[str]) -> list[dict]:
     unique, seen = {}, set()
     for c in cams:
         url = c.get("stream_url")
-        if c.get("url_type") in ("youtube", "viewer", "page") or not url:
+        if c.get("url_type") in ("youtube", "viewer", "page", "image") or not url:  # "image": stills, never video
             continue
         key = _same_stream(url)
         if key in seen or c["id"] in unique:
@@ -231,7 +249,8 @@ def verdict(r: dict, bar: Bar) -> str | None:
         return "H.265 video, which most browsers can't play"
     if r.get("codec") not in (None, "h264"):
         return f"{r['codec']} video, which browsers can't play"
-    if bar.min_fps and r.get("fps") is not None and r["fps"] < bar.min_fps:
+    # Half a frame of slack: "15 fps" video often measures 14.9.
+    if bar.min_fps and r.get("fps") is not None and r["fps"] < bar.min_fps - 0.5:
         return f"choppy: {r['fps']:g} frames a second"
     if bar.max_delay and (r.get("delay_s") or 0) > bar.max_delay:
         return f"too far behind: about {r['delay_s']:.0f} s"
@@ -273,34 +292,67 @@ def test_all(cams: list[dict], bar: Bar, workers: int, retest: bool) -> list[dic
         print(f"Skipping {len(cams) - len(todo)} cameras found too small in the last {SMALL_SKIP_DAYS} days "
               f"(--retest to check them again).")
 
-    print(f"Testing {len(todo)} cameras, {workers} at a time...")
+    # Mixed up, so the cameras being tested at any moment are spread over many
+    # servers. MJPEG goes first, on its own and fewer at a time.
+    random.Random(0).shuffle(todo)
+    mjpeg = [c for c in todo if c.get("url_type") == "stream"]
+    others = [c for c in todo if c.get("url_type") != "stream"]
+    print(f"Testing {len(todo)} cameras, up to {workers} at a time...", flush=True)
     started = time.monotonic()
     servers = _Servers()
 
+    def host_of(c: dict) -> str:
+        return (urlparse(c["stream_url"]).hostname or "").lower()
+
     def probe(c: dict) -> dict:
-        host = (urlparse(c["stream_url"]).hostname or "").lower()
-        if servers.given_up(host):
-            return scan._result(c, status="offline",
-                                error=f"server not answering you (gave up after {HOST_GIVE_UP} cameras)")
-        try:
-            found = scan.probe_url(c["stream_url"], min_height=bar.min_height)
-        except Exception as e:  # one bad camera must never stop the run
-            found = {"status": "offline", "error": type(e).__name__}
+        host = host_of(c)
+        with servers.slot(host):
+            if servers.given_up(host):
+                return scan._result(c, status="offline",
+                                    error="server stopped answering partway through" if host in servers.quiet else
+                                    f"server not answering you (gave up after {HOST_GIVE_UP} cameras)")
+            try:
+                found = scan.probe_url(c["stream_url"], min_height=bar.min_height)
+            except Exception as e:  # one bad camera must never stop the run
+                found = {"status": "offline", "error": type(e).__name__}
         r = scan._result(c, **found)
         r["score"] = scan.score(r)
         servers.note(host, r)
         return r
 
     fresh: list[dict] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(probe, c) for c in todo]
-        for n, fut in enumerate(as_completed(futures), start=1):
-            fresh.append(fut.result())
-            if n % 100 == 0 or n == len(todo):
-                ok = sum(1 for r in fresh if verdict(r, bar) is None)
-                print(f"  {n}/{len(todo)} tested, {ok} look proper so far ({time.monotonic() - started:.0f} s)")
+
+    def run(batch: list[dict], at_once: int, label: str) -> list[dict]:
+        out: list[dict] = []
+        began = time.monotonic()
+        with ThreadPoolExecutor(max_workers=at_once) as pool:
+            for n, fut in enumerate(as_completed([pool.submit(probe, c) for c in batch]), start=1):
+                out.append(fut.result())
+                if n % 100 == 0 or n == len(batch):
+                    ok = sum(1 for r in out if verdict(r, bar) is None)
+                    left = (time.monotonic() - began) / n * (len(batch) - n)
+                    print(f"  {label}: {n}/{len(batch)} ({n / len(batch):.0%}), {ok} look proper, "
+                          f"{(time.monotonic() - started) / 60:.0f} min gone, about {left / 60:.0f} min left",
+                          flush=True)
+        return out
+
+    fresh += run(mjpeg, min(workers, MJPEG_AT_ONCE), "MJPEG")
+    fresh += run(others, workers, "HLS")
+
+    # A busy moment can time out a good camera: try those once more, if their
+    # server answered for any other camera.
+    by_id = {c["id"]: c for c in todo}
+    again = [r["id"] for r in fresh if r.get("status") == "offline" and "Timeout" in (r.get("error") or "")
+             and host_of(by_id[r["id"]]) in servers.answered - servers.quiet]
+    if again:
+        retried = {r["id"]: r for r in run([by_id[i] for i in again], min(workers, 24), "Second try")}
+        fresh = [retried.get(r["id"], r) for r in fresh]
     if servers.skipped():
         print("Servers that didn't answer you (their other cameras were skipped): " + ", ".join(servers.skipped()))
+
+    if servers.quiet:
+        print("Servers that stopped answering partway through (try them again another day with "
+              "--source ... --add): " + ", ".join(sorted(servers.quiet)))
 
     # Second look, a chunk later, only at HLS cameras that pass everything
     # else: a live stream has added new video by then.
@@ -330,7 +382,8 @@ QUALITY_FIELDS = ("status", "kind", "live", "delay_s", "segment_s", "codec", "wi
                   "score", "probed_url", "tested_at")
 
 
-def save(cams: list[dict], results: list[dict], bar: Bar) -> list[dict]:
+def save(cams: list[dict], results: list[dict], bar: Bar, add: bool = False) -> list[dict]:
+    """add: keep the last run's cameras from sources this run didn't test."""
     by_id = {c["id"]: c for c in cams}
     proper, rows = [], []
     for r in results:
@@ -350,6 +403,15 @@ def save(cams: list[dict], results: list[dict], bar: Bar) -> list[dict]:
             "tested_at": r.get("tested_at") or "skipped (known too small)",
             "stream_url": r["stream_url"],
         })
+    if add:
+        tested = {c["source"] for c in cams}
+        try:
+            old = json.loads(OUT_PATH.read_text(encoding="utf-8"))["cameras"]
+            with REPORT_PATH.open(newline="", encoding="utf-8-sig") as f:
+                old_rows = [row for row in csv.DictReader(f) if row["source"] not in tested]
+        except FileNotFoundError:
+            old, old_rows = [], []
+        proper += [c for c in old if c["source"] not in tested]
     proper.sort(key=lambda c: (c["q"]["delay_s"] or 0, -(c["q"]["height"] or 0)))
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps({
@@ -362,6 +424,8 @@ def save(cams: list[dict], results: list[dict], bar: Bar) -> list[dict]:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["verdict"])
         writer.writeheader()
         writer.writerows(rows)
+        if add:
+            writer.writerows(old_rows)
     return rows
 
 
@@ -405,11 +469,14 @@ def main(argv: list[str] | None = None) -> None:
                    help="camera groups to search (default: " + " ".join(g.key for g in GROUPS if g.default) + ")")
     p.add_argument("--source", nargs="+", help="only these camera sources, e.g. taichung argus-bantul")
     p.add_argument("--min-height", type=int, default=720, help="smallest picture height in pixels (default 720)")
-    p.add_argument("--min-fps", type=float, default=2.0, help="fewest frames a second (default 2; 0 = any)")
-    p.add_argument("--max-delay", type=float, default=15.0,
-                   help="most seconds behind real time (default 15; MJPEG is about 1)")
-    p.add_argument("--workers", type=int, default=12, help="cameras tested at once (default 12; be polite)")
+    p.add_argument("--min-fps", type=float, default=15.0, help="fewest frames a second (default 15; 0 = any)")
+    p.add_argument("--max-delay", type=float, default=30.0,
+                   help="most seconds behind real time (default 30; MJPEG is about 1)")
+    p.add_argument("--workers", type=int, default=48,
+                   help="cameras tested at once (default 48; never more than 6 on one server)")
     p.add_argument("--retest", action="store_true", help="also retest cameras found too small recently")
+    p.add_argument("--add", action="store_true",
+                   help="with --group or --source: update only those, and keep the rest of the last list")
     p.add_argument("--list", action="store_true", help="show the groups and exit")
     args = p.parse_args(argv)
 
@@ -431,8 +498,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("No candidate cameras found. Check your internet connection.")
     print(f"\n{len(cams):,} candidate cameras. The bar: {bar.min_height}p or better, "
           f"{bar.min_fps:g}+ frames a second, at most {bar.max_delay:g} s behind real time.")
-    results = test_all(cams, bar, max(1, min(args.workers, 24)), args.retest)
-    rows = save(cams, results, bar)
+    results = test_all(cams, bar, max(1, min(args.workers, 64)), args.retest)
+    rows = save(cams, results, bar, args.add)
     summary(rows)
 
 

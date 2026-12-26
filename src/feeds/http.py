@@ -40,6 +40,14 @@ class _GovTWAdapter(HTTPAdapter):
         kwargs["ssl_context"] = _ssl_context()
         return super().proxy_manager_for(*args, **kwargs)
 
+    def cert_verify(self, conn, url, verify, cert):
+        """Certificates are checked as always, but against the CA list already
+        loaded in the shared context. requests would otherwise read the whole
+        list again for every connection (0.2 s of work each)."""
+        super().cert_verify(conn, url, verify, cert)
+        if verify is True:
+            conn.ca_certs = conn.ca_cert_dir = None
+
 
 def make_session() -> requests.Session:
     session = requests.Session()
